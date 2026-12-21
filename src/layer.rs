@@ -48,13 +48,13 @@ pub fn motors() -> (f32, f32) {
 const RUMBLE: u8 = 0x03;
 const RUMBLE_V2: u8 = 0x04;
 
-/// What a layer report (from its flags on) says of the motors: `Some(heavy << 8 | light)` when it sets them, `Some(0)`
-/// for an all-zero report (some layers stop rumble so, not with a flagged stop), `None` when it says nothing of them
-/// (a light bar or trigger update): the motors run on as they were. Read as one stop, such an update used to end
-/// the rumble played in the haptics. (After yadavsachinX's fork of this mod, `output.rs`.)
+/// What a layer report (from its flags on) says of the motors: `Some(heavy << 8 | light)` when it sets them, and
+/// `Some(0)` when it does not: the layer ends rumble with a report that leaves the motor bits off (a light bar or
+/// trigger update), so keeping the motors on through such a report (1.2.0) left the pad vibrating after the car's
+/// engine stopped.
 fn motor_request(e: &[u8]) -> Option<u32> {
     if e[0] & RUMBLE == 0 && e[38] & RUMBLE_V2 == 0 {
-        return e[..47].iter().all(|&b| b == 0).then_some(0);
+        return Some(0);
     }
     Some(u32::from(e[3]) << 8 | u32::from(e[2]))
 }
@@ -271,12 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn an_update_that_says_nothing_of_the_motors_leaves_them_running() {
+    fn an_update_without_the_motor_bits_stops_them() {
         let mut e = [0u8; 47];
         assert_eq!(motor_request(&e), Some(0)); // all zero: a stop
         e[0] = 0x0C; // trigger effects only
         e[1] = 0x14; // light bar
-        assert_eq!(motor_request(&e), None);
+        e[2..4].copy_from_slice(&[10, 200]); // stale motor bytes without the bits
+        assert_eq!(motor_request(&e), Some(0)); // the layer's stop: the engine rumble must end
         e[0] |= 0x03;
         e[2..4].copy_from_slice(&[10, 200]);
         assert_eq!(motor_request(&e), Some(200 << 8 | 10));
