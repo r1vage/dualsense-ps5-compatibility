@@ -359,6 +359,7 @@ pub fn install(base: usize, haptics: bool, gain_db: f32, band: bool) -> hook::Re
     *lock() = Some(Ring { data: vec![[0.0; 2]; RING].into_boxed_slice(), start: 0, len: 0 });
     hook::enter(at, OUTPUT_PROLOGUE.len(), output_step as unsafe extern "system" fn(usize) -> usize as usize)?;
     std::thread::Builder::new().name("dualsense-ps5 player".into()).spawn(player::run).map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("dualsense-ps5 output".into()).spawn(player::watch_output).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -368,11 +369,11 @@ mod player {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
         AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+        IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
-    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
     use windows::core::GUID;
 
     /// `PKEY_Device_FriendlyName`.
@@ -384,6 +385,64 @@ mod player {
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    /// `PKEY_AudioEndpoint_FormFactor`: 3 headphones, 5 headset.
+    const FORM_FACTOR: PROPERTYKEY =
+        PROPERTYKEY { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+
+    /// Whether an output is headphones: by its form factor, or by its name, since some drivers give their headphone
+    /// output the speakers' form factor (seen: a USB sound card's "Headphones").
+    pub(super) fn is_headphones(form_factor: Option<u32>, name: &str) -> bool {
+        let name = name.to_lowercase();
+        matches!(form_factor, Some(3 | 5))
+            || ["headphone", "headset", "earphone", "earbud"].iter().any(|word| name.contains(word))
+    }
+
+    /// Windows' default output (the one the game plays on): whether it is headphones, and its name.
+    unsafe fn default_output(devices: &IMMDeviceEnumerator) -> windows::core::Result<(bool, String)> {
+        // SAFETY: COM calls with parameters built here; each property is read, then freed.
+        unsafe {
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let store = device.OpenPropertyStore(STGM_READ)?;
+            let mut name = String::new();
+            if let Ok(mut value) = store.GetValue(&FRIENDLY_NAME) {
+                let inner = &value.Anonymous.Anonymous;
+                if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                    name = inner.Anonymous.pwszVal.to_string().unwrap_or_default();
+                }
+                let _ = PropVariantClear(&mut value);
+            }
+            let mut form = None;
+            if let Ok(mut value) = store.GetValue(&FORM_FACTOR) {
+                let inner = &value.Anonymous.Anonymous;
+                if inner.vt == VT_UI4 {
+                    form = Some(inner.Anonymous.ulVal);
+                }
+                let _ = PropVariantClear(&mut value);
+            }
+            Ok((is_headphones(form, &name), name))
+        }
+    }
+
+    /// Follows Windows' default output, once a second: on headphones the pad's speaker is left out (calls and the
+    /// radio stay in the game's own sound, in the headphones); on speakers or a television it plays again.
+    pub fn watch_output() {
+        // SAFETY: COM on this thread of ours; the enumerator is made once and asked once a second.
+        unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return;
+            }
+            let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                return;
+            };
+            loop {
+                if let Ok((headphones, name)) = default_output(&devices) {
+                    speaker::headphones(headphones, &name);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
 
     pub fn run() {
         // SAFETY: COM on this thread of ours.
@@ -852,6 +911,19 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headphones_by_form_factor_or_name() {
+        use super::player::is_headphones;
+        // A USB sound card's headphone output that says it is speakers (form factor 1).
+        assert!(is_headphones(Some(1), "Headphones (Razer USB Sound Card)"));
+        assert!(!is_headphones(Some(1), "Speakers (Realtek(R) Audio)"));
+        assert!(!is_headphones(Some(9), "S24E500 (NVIDIA High Definition Audio)"));
+        assert!(is_headphones(Some(3), "Output"));
+        assert!(is_headphones(Some(5), "Output"));
+        assert!(is_headphones(None, "USB HEADSET"));
+        assert!(!is_headphones(None, ""));
+    }
 
     #[test]
     fn actuators_on_channels_3_and_4() {

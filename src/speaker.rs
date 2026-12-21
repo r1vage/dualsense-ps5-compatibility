@@ -382,9 +382,28 @@ pub fn route(on: bool) {
     apply();
 }
 
-/// Routes selector 6 to `Pad` once it is both wanted and made.
+/// Whether Windows' default output is headphones: the speaker is then left out.
+static HEADPHONES: AtomicBool = AtomicBool::new(false);
+
+/// Windows' default output, as the output watcher sees it each second; logged when it changes.
+pub fn headphones(on: bool, name: &str) {
+    if HEADPHONES.swap(on, Ordering::AcqRel) != on || !OUTPUT_SEEN.swap(true, Ordering::AcqRel) {
+        if on {
+            crate::log!("speaker: Windows plays on headphones ({name}); calls and the radio stay in them, not on the pad");
+        } else {
+            crate::log!("speaker: Windows plays on {name}; calls and the radio go to the pad's speaker");
+        }
+        apply();
+    }
+}
+static OUTPUT_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Routes selector 6 to `Pad` once it is both wanted and made, and Windows does not play on headphones.
 fn apply() {
-    let on = WANTED.load(Ordering::Acquire) && INSTALLED.load(Ordering::Acquire) && GROUP_ID.load(Ordering::Acquire) >= 0;
+    let on = WANTED.load(Ordering::Acquire)
+        && !HEADPHONES.load(Ordering::Acquire)
+        && INSTALLED.load(Ordering::Acquire)
+        && GROUP_ID.load(Ordering::Acquire) >= 0;
     if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
         if on {
             crate::log!("speaker: selector 6 (phone, calls, radio) on the pad's speaker, as on the PS5");
