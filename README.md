@@ -132,8 +132,8 @@ GPL-3.0-or-later (LICENSE).
   layers by way of VODKA pull request 518 (swad231).
 - Haptics layers, rumble voices, Bluetooth link check, `game_vibration`, the speaker under larp-more-better 0.7,
   `ps5_lightbar`, the idle switch-off and `report_disconnect`: felix-297 (pull request 1).
-- Rumble that runs on through layer updates that say nothing of the motors, and the speaker kept against the layer's
-  audio settings: after [yadavsachinX's fork](https://github.com/yadavsachinX/dualsense-vodkaEnhanced) (GPL-3.0).
+- The speaker kept against the layer's audio settings: after
+  [yadavsachinX's fork](https://github.com/yadavsachinX/dualsense-vodkaEnhanced) (GPL-3.0).
 - Bluetooth speaker report: [DS5Dongle](https://github.com/awalol/DS5Dongle) (MIT).
 - The layout of the pad's input reports (`idle_timeout`): read from the Linux kernel's `hid-playstation` driver.
   The idle switch-off ends the Bluetooth link as controller remappers do (`IOCTL_BTH_DISCONNECT_DEVICE`). No code
