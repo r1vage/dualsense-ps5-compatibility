@@ -491,13 +491,32 @@ mod player {
         }
     }
 
-    /// Leaves a Bluetooth pad to its own rumble until it goes away, or a USB endpoint to play on comes.
+    /// How often a parked pad's link is counted again.
+    const RECHECK: Duration = Duration::from_secs(10);
+
+    /// Leaves a Bluetooth pad to its own rumble until it goes away, a USB endpoint to play on comes, or its link is
+    /// fast enough again (other Bluetooth audio on the same adapter, such as headphones, slows it while it plays):
+    /// then the caller counts it once more and the haptics and speaker come back without a restart.
     fn park(pad: &pad::Pad) {
+        let min_rate = BT_MIN_RATE.load(Ordering::Relaxed);
         let mut seen = 0;
+        let mut last = Instant::now();
         while pad.connected() {
             // SAFETY: COM calls on the player's thread, as in `run`.
             if matches!(unsafe { find() }, Ok(Some(_))) {
                 return;
+            }
+            if min_rate > 0 && last.elapsed() >= RECHECK {
+                last = Instant::now();
+                if let Some(mut reader) = pad::Reader::new(pad) {
+                    if let Link::Fast(rate) = check_link(&mut reader, pad, min_rate) {
+                        crate::log!(
+                            "haptics: the Bluetooth link is fast enough again ({rate:.0} input reports a second); \
+                             haptics and the speaker come back"
+                        );
+                        return;
+                    }
+                }
             }
             seen = pad::wait_change(seen, true);
         }
