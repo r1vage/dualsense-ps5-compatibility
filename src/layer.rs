@@ -25,7 +25,8 @@ type WriteFileFn = unsafe extern "system" fn(HANDLE, *const u8, u32, *mut u32, *
 static REAL: AtomicUsize = AtomicUsize::new(0);
 /// The motors the layer last asked for: heavy (left) in the high byte, light (right) in the low one.
 static MOTORS: AtomicU32 = AtomicU32::new(0);
-/// The last DualSense report the layer wrote, as it wrote it, and whether it was for Bluetooth.
+/// The last DualSense report the layer wrote that said something of its motors, as it wrote it, and whether it was
+/// for Bluetooth.
 static LAST: Mutex<Option<(Vec<u8>, bool)>> = Mutex::new(None);
 
 /// Where a DualSense state report's flags start, and whether it is the Bluetooth one (USB 0x02, Bluetooth 0x31).
@@ -43,11 +44,43 @@ pub fn motors() -> (f32, f32) {
     (f32::from((m >> 8) as u8) / 255.0, f32::from(m as u8) / 255.0)
 }
 
+/// The vibration-emulation bits: in the first flags byte, and the second form's in the flags at +38.
+const RUMBLE: u8 = 0x03;
+const RUMBLE_V2: u8 = 0x04;
+
+/// What a layer report (from its flags on) says of the motors: `Some(heavy << 8 | light)` when it sets them, `Some(0)`
+/// for an all-zero report (some layers stop rumble so, not with a flagged stop), `None` when it says nothing of them
+/// (a light bar or trigger update): the motors run on as they were. Read as one stop, such an update used to end
+/// the rumble played in the haptics. (After yadavsachinX's fork of this mod, `output.rs`.)
+fn motor_request(e: &[u8]) -> Option<u32> {
+    if e[0] & RUMBLE == 0 && e[38] & RUMBLE_V2 == 0 {
+        return e[..47].iter().all(|&b| b == 0).then_some(0);
+    }
+    Some(u32::from(e[3]) << 8 | u32::from(e[2]))
+}
+
+/// While the speaker plays, a layer report's audio settings (its routing, 0x80, and speaker volume, 0x20) are made
+/// ours, so a layer that sends its own (the pad's headphone path) does not take the speaker away mid-call. The other
+/// audio settings go through. (After yadavsachinX's fork, as above.) True if anything was changed.
+fn keep_speaker(e: &mut [u8]) -> bool {
+    if e[0] & 0xA0 == 0 {
+        return false;
+    }
+    if e[0] & 0x20 != 0 {
+        e[5] = 0x64;
+    }
+    if e[0] & 0x80 != 0 {
+        e[7] = (e[7] & !0x30) | 0x30 | 0x08;
+    }
+    true
+}
+
 /// `report` with the flag bits in `clear` and the motors cleared (on Bluetooth with its CRC made again).
 fn without(report: &[u8], clear: u8) -> Option<Vec<u8>> {
     let (at, bluetooth) = flags_at(report)?;
     let mut r = report.to_vec();
     r[at] &= !clear;
+    r[at + 38] &= !RUMBLE_V2;
     r[at + 2] = 0;
     r[at + 3] = 0;
     if bluetooth {
@@ -59,7 +92,7 @@ fn without(report: &[u8], clear: u8) -> Option<Vec<u8>> {
 
 /// `report` without motors or vibration-emulation bits.
 pub fn quiet(report: &[u8]) -> Option<Vec<u8>> {
-    without(report, 0x03)
+    without(report, RUMBLE)
 }
 
 fn is_dualsense(handle: HANDLE) -> bool {
@@ -79,19 +112,32 @@ unsafe extern "system" fn write_file(h: HANDLE, buf: *const u8, len: u32, writte
         if let Some((at, bluetooth)) = flags_at(report)
             && is_dualsense(h)
         {
-            // A report without the bits leaves the motors off.
-            let on = report[at] & 0x03 != 0;
-            let (heavy, light) = if on { (report[at + 3], report[at + 2]) } else { (0, 0) };
-            MOTORS.store(u32::from(heavy) << 8 | u32::from(light), Ordering::Relaxed);
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((report.to_vec(), bluetooth));
+            let request = motor_request(&report[at..]);
+            let on = request.is_some_and(|m| m != 0);
+            if let Some(m) = request {
+                MOTORS.store(m, Ordering::Relaxed);
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((report.to_vec(), bluetooth));
+            }
             if haptics::LOG_BURSTS.load(std::sync::atomic::Ordering::Relaxed) {
                 crate::log!(
-                    "layer report: flags {:02x} {:02x}, motors heavy {} light {}{}",
-                    report[at], report[at + 1], heavy, light,
+                    "layer report: flags {:02x} {:02x}, motors {}{}",
+                    report[at], report[at + 1],
+                    request.map_or("unchanged".to_string(), |m| format!("heavy {} light {}", m >> 8, m & 0xFF)),
                     if haptics::streaming() && on { " (sent without rumble)" } else { "" }
                 );
             }
-            let mut out = if haptics::streaming() && on { quiet(report) } else { None };
+            let mut out = if haptics::streaming() && request.is_some() { quiet(report) } else { None };
+            if pad::speaker_active() {
+                let mut r = out.take().unwrap_or_else(|| report.to_vec());
+                let kept = keep_speaker(&mut r[at..]);
+                if kept && bluetooth {
+                    let crc = crc32(&[&[0xA2], &r[..74]]);
+                    r[74..78].copy_from_slice(&crc.to_le_bytes());
+                }
+                if kept || r != report {
+                    out = Some(r);
+                }
+            }
             // Ours (the light bar and player lights) over the layer's.
             let lights = crate::lights::current();
             if lights != crate::lights::Shown::default() {
@@ -222,6 +268,36 @@ mod tests {
         assert_eq!(&q[3..7], &[0x04, 0x04, 0, 0]);
         assert_eq!(q[74..78], crc32(&[&[0xA2], &q[..74]]).to_le_bytes());
         assert!(quiet(&[0x05; 48]).is_none());
+    }
+
+    #[test]
+    fn an_update_that_says_nothing_of_the_motors_leaves_them_running() {
+        let mut e = [0u8; 47];
+        assert_eq!(motor_request(&e), Some(0)); // all zero: a stop
+        e[0] = 0x0C; // trigger effects only
+        e[1] = 0x14; // light bar
+        assert_eq!(motor_request(&e), None);
+        e[0] |= 0x03;
+        e[2..4].copy_from_slice(&[10, 200]);
+        assert_eq!(motor_request(&e), Some(200 << 8 | 10));
+        e[0] &= !0x03;
+        e[38] = 0x04; // the second form's bit alone
+        assert_eq!(motor_request(&e), Some(200 << 8 | 10));
+    }
+
+    #[test]
+    fn the_speaker_keeps_its_path_and_volume_against_a_layer_report() {
+        let mut e = [0u8; 47];
+        e[0] = 0x80 | 0x20 | 0x10; // routing, speaker volume, headphone volume
+        e[4] = 0x33; // headphone volume: goes through
+        e[5] = 0x10;
+        e[7] = 0x01; // the layer's path (headphones), a microphone bit kept
+        assert!(keep_speaker(&mut e));
+        assert_eq!((e[4], e[5], e[7]), (0x33, 0x64, 0x39));
+        let mut none = [0u8; 47];
+        none[0] = 0x0C;
+        assert!(!keep_speaker(&mut none));
+        assert_eq!(none[5], 0);
     }
 
     #[test]

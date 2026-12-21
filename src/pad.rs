@@ -267,6 +267,11 @@ pub fn bluetooth() -> Option<Arc<Pad>> {
     lock().iter().find(|p| p.bluetooth).cloned()
 }
 
+/// Whether the pads were last told to play on their speaker.
+pub fn speaker_active() -> bool {
+    AUDIO.load(Ordering::Acquire) == Audio::Speaker as u8
+}
+
 /// Puts every pad's sound on its speaker, or gives it its own path back.
 pub fn speaker(on: bool) {
     let audio = if on { Audio::Speaker } else { Audio::Restored };
