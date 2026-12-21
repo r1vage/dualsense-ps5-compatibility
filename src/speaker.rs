@@ -35,6 +35,17 @@
 //! `LARP_DS_SPEAKER=1` turns it on. Over Bluetooth the same ring goes to
 //! the pad as Opus (`haptics`).
 //!
+//! larp-more-better has a pad speaker of its own (over USB only) on three
+//! of these sites: the fallback, the selector-6 case and the radio's store.
+//! Up to 0.6 it leaves them alone when its DualSense haptics are off; from
+//! 0.7 it hooks them at every start and the setting only keeps its player
+//! from running, so this mod found other code there and its speaker stayed
+//! silent. [`layers`] knows those hooks by their code, and ours are written
+//! in their place: the layer's speaker then gets no sound, this one plays.
+//! It also hooks the end of `PadHaptics`' maker, to make a `Pad` group of
+//! its own; that jump is made the title's again ([`layers_maker`]), so that
+//! there is one `Pad`, as on the PS5 and on the other layers.
+//!
 //! Ported from DualSense PS5 Parity 1.3
 //! (github.com/Chris346logo/dualsense-ps5-parity, GPL-3.0-or-later), without
 //! its tracing. Addresses are title offsets of game 1.0.2.1; every placement
@@ -59,15 +70,21 @@ const PAD_HAPTICS_MAKER: usize = 0x5cb_2fd0;
 /// The mix manager's group maker and its registration.
 const MAKE_GROUP: usize = 0x180_e380;
 const REGISTER_GROUP: usize = 0x58f_baa0;
+/// The end of `PadHaptics`' maker: its jump to the registration.
+const MAKER_END: usize = 0x5cb_302b;
+const MAKER_END_BYTES: [u8; 5] = [0xe9, 0x70, 0x8a, 0xc4, 0xff];
 /// In the manager: the room for groups (u32, beside the count of groups
 /// made), and the registered groups' count (of 18 places from +0x1240).
 const GROUP_ROOM: usize = 0x10;
 const REGISTERED: usize = 0x12d0;
 const REGISTER_ROOM: u32 = 18;
 
-/// The routing's fallback, `mov edi, 2` (the voice's selector 6 made 2).
+/// The routing's fallback, `mov edi, 2` (the voice's selector 6 made 2),
+/// and the jump back into the routing that follows it.
 const FALLBACK: usize = 0x4de_69cf;
 const FALLBACK_BYTES: [u8; 5] = [0xbf, 0x02, 0x00, 0x00, 0x00];
+const FALLBACK_JUMP: [u8; 5] = [0xe9, 0xdf, 0xfd, 0xff, 0xff];
+const ROUTING: usize = 0x4de_67b8;
 /// The selector's group lookup and its call in the routing.
 const LOOKUP: usize = 0x4de_7250;
 const LOOKUP_CALL: usize = 0x4de_6ab3;
@@ -127,12 +144,15 @@ pub fn set_volume(percent: u8) {
 /// The image of `the supported build` is mapped at `base` and no title
 /// code runs yet.
 pub unsafe fn install(base: usize) -> Result<(), String> {
+    // The title's code, or larp-more-better's hooks on it.
+    let layers = layers(base);
+    let (fallback, je) = layers.as_ref().map_or((FALLBACK_BYTES, SELECTOR_6_BYTES), |l| (l.fallback, l.selector_6));
     // All or none: every site is compared before any is written.
     let sites: [(usize, &[u8]); 5] = [
         (MAKERS_CALL, &MAKERS_CALL_BYTES),
-        (FALLBACK, &FALLBACK_BYTES),
+        (FALLBACK, &fallback),
         (LOOKUP_CALL, &LOOKUP_CALL_BYTES),
-        (SELECTOR_6, &SELECTOR_6_BYTES),
+        (SELECTOR_6, &je),
         (SEND, &SEND_ENTRY),
     ];
     for (rva, bytes) in sites {
@@ -150,32 +170,94 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     {
         crate::hook::call_site(base + MAKERS_CALL, &MAKERS_CALL_BYTES, make_groups as *const () as usize)
             .map_err(|e| format!("the group makers: {e}"))?;
-        crate::hook::call_stub(base + FALLBACK, &FALLBACK_BYTES, &fallback_stub())
+        crate::hook::call_stub(base + FALLBACK, &fallback, &fallback_stub())
             .map_err(|e| format!("the routing's fallback: {e}"))?;
         crate::hook::call_site(base + LOOKUP_CALL, &LOOKUP_CALL_BYTES, group_for as *const () as usize)
             .map_err(|e| format!("the group lookup: {e}"))?;
-        crate::hook::jump_site(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
+        crate::hook::jump_site(base + SELECTOR_6, &je, selector_6 as *const () as usize)
             .map_err(|e| format!("the selector-6 case: {e}"))?;
     }
     INSTALLED.store(true, Ordering::Release);
+    let radio = layers.as_ref().and_then(|l| layers_radio(base + RADIO_STORE, l.page)).unwrap_or(RADIO_STORE_BYTES);
     // On its own: without it the radio stays on the television, and the rest of the speaker works.
     // SAFETY: the caller's; mapped code.
-    if let Err(e) = place_radio(base + RADIO_STORE) {
+    if let Err(e) = place_radio(base + RADIO_STORE, &radio) {
         crate::log!("speaker: the police radio's hook was not placed, it stays on the television: {e}");
+    }
+    if let Some(l) = &layers {
+        crate::log!("speaker: larp-more-better's own pad speaker was hooked on the routing; this one is in its place");
+        match layers_maker(base + MAKER_END, l.page) {
+            Ok(true) => {}
+            Ok(false) => crate::log!("speaker: the end of PadHaptics' maker is not larp-more-better's hook; left as it is"),
+            Err(e) => crate::log!("speaker: larp-more-better still makes a Pad group of its own beside ours: {e}"),
+        }
     }
     Ok(())
 }
 
-/// Puts [`police_radio`] in place of the store at `at`: a jump over the whole
-/// instruction (`jump_site` only re-aims a conditional jump).
+/// larp-more-better's hooks on the routing: what is at the fallback and at
+/// the selector-6 `je` now, and the page its stubs are in.
+struct Layers {
+    fallback: [u8; 5],
+    selector_6: [u8; 6],
+    page: usize,
+}
+
+/// larp-more-better's hooks on the routing (its `hook_pad_speaker`, 0.6.3
+/// and 0.7.0), known by their code: at the fallback a `jmp` to its `mov
+/// edi, [its selector]; jmp [the routing]`, with the title's own jump still
+/// behind it, and the selector-6 `je` aimed into the same page of its stubs.
+/// Anything else there is not known, and left as it is.
+fn layers(base: usize) -> Option<Layers> {
+    let fallback: [u8; 5] = crate::hook::peek(base + FALLBACK)?;
+    let selector_6: [u8; 6] = crate::hook::peek(base + SELECTOR_6)?;
+    if fallback[0] != 0xe9
+        || selector_6[..2] != SELECTOR_6_BYTES[..2]
+        || crate::hook::peek(base + FALLBACK + 5) != Some(FALLBACK_JUMP)
+    {
+        return None;
+    }
+    let stub = crate::hook::target(base + FALLBACK + 5, &fallback[1..]);
+    let page = stub & !0xfff;
+    let mut code = [0x8b, 0x3d, 0x1a, 0, 0, 0, 0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    code[12..].copy_from_slice(&((base + ROUTING) as u64).to_le_bytes());
+    let case = crate::hook::target(base + SELECTOR_6 + 6, &selector_6[2..]);
+    (crate::hook::peek(stub) == Some(code) && case & !0xfff == page).then_some(Layers { fallback, selector_6, page })
+}
+
+/// Makes the end of `PadHaptics`' maker the title's again where
+/// larp-more-better's jump into the page of its stubs is: from there it
+/// makes a `Pad` group of its own, which with ours would be one group more
+/// than the PS5 build has. Whether that was there.
+fn layers_maker(at: usize, page: usize) -> crate::hook::Result<bool> {
+    match crate::hook::peek::<5>(at) {
+        Some(now) if now[0] == 0xe9 && crate::hook::target(at + 5, &now[1..]) & !0xfff == page => {
+            crate::hook::patch(at, &now, &MAKER_END_BYTES).map(|()| true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// larp-more-better's jump at the radio's store, if that is what is there:
+/// a `jmp` into the page of its stubs, then a four-byte no-op.
+fn layers_radio(at: usize, page: usize) -> Option<[u8; 9]> {
+    let now: [u8; 9] = crate::hook::peek(at)?;
+    (now[0] == 0xe9 && now[5..] == [0x0f, 0x1f, 0x40, 0x00] && crate::hook::target(at + 5, &now[1..5]) & !0xfff == page)
+        .then_some(now)
+}
+
+/// Puts [`police_radio`] in place of the store at `at` (`now`: the title's
+/// store, or the layer's jump over it): a jump over the whole instruction
+/// (`jump_site` only re-aims a conditional jump).
 ///
 /// # Safety
 /// `at` is mapped code that no thread is running.
-fn place_radio(at: usize) -> crate::hook::Result {
+fn place_radio(at: usize, now: &[u8; 9]) -> crate::hook::Result {
     RADIO_BACK.store(at + RADIO_STORE_BYTES.len(), Ordering::Release);
-    // SAFETY: the caller's; the nine bytes are one instruction, compared
-    // before it is written, and the hook does its store and jumps past it.
-    crate::hook::replace(at, &RADIO_STORE_BYTES, police_radio as *const () as usize)
+    // SAFETY: the caller's; the nine bytes are one instruction (or the jump
+    // a layer wrote over all of it), compared before they are written, and
+    // the hook does the title's store and jumps past it.
+    crate::hook::replace(at, now, police_radio as *const () as usize)
 }
 
 /// In place of the store of the radio sound's mix group: the same store, and
@@ -380,6 +462,9 @@ mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 
+    /// The tests that set the module's statics run one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_sites_line_up() {
         // The calls' displacements name the functions they call.
@@ -387,6 +472,7 @@ mod tests {
             (site + 5).wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize)
         };
         assert_eq!(target(MAKERS_CALL, &MAKERS_CALL_BYTES), PAD_HAPTICS_MAKER);
+        assert_eq!(target(MAKER_END, &MAKER_END_BYTES), REGISTER_GROUP);
         assert_eq!(target(LOOKUP_CALL, &LOOKUP_CALL_BYTES), LOOKUP);
         let je = (SELECTOR_6 + 6).wrapping_add_signed(i32::from_le_bytes(SELECTOR_6_BYTES[2..].try_into().unwrap()) as isize);
         assert_eq!(je, SELECTOR_6_CASE);
@@ -415,6 +501,7 @@ mod tests {
 
     #[test]
     fn routed_once_wanted_and_made() {
+        let _one = lock(&ONE_AT_A_TIME);
         // The player starts, and asks, before the title's audio set-up has
         // made `Pad` (1.6 s before, over Bluetooth): routed once it is made.
         INSTALLED.store(true, Ordering::Release);
@@ -429,7 +516,7 @@ mod tests {
             let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
             assert!(!page.is_null());
             std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
-            place_radio(page as usize + 7).expect("the radio's hook");
+            place_radio(page as usize + 7, &RADIO_STORE_BYTES).expect("the radio's hook");
             std::mem::transmute(page)
         };
         // The mix group is stored as before; the route is 6 only while routed.
@@ -452,5 +539,111 @@ mod tests {
         INSTALLED.store(false, Ordering::Release);
         GROUP.store(0, Ordering::Release);
         GROUP_ID.store(-1, Ordering::Release);
+    }
+
+    #[test]
+    fn ours_go_in_place_of_larp_more_betters_hooks() {
+        let _one = lock(&ONE_AT_A_TIME);
+        // An image of our own with the title's code at the sites.
+        // SAFETY: new pages of ours, never freed; every write is inside them.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), MAKER_END + 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let put = |rva: usize, bytes: &[u8]| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + rva) as *mut u8, bytes.len()) };
+        let rel = |next: usize, to: usize| (i32::try_from(to as i64 - next as i64).unwrap()).to_le_bytes();
+        put(MAKERS_CALL, &MAKERS_CALL_BYTES);
+        put(LOOKUP_CALL, &LOOKUP_CALL_BYTES);
+        put(SEND, &SEND_ENTRY);
+        put(FALLBACK, &FALLBACK_BYTES);
+        put(FALLBACK + 5, &FALLBACK_JUMP);
+        put(SELECTOR_6, &SELECTOR_6_BYTES);
+        put(MAKER_END, &MAKER_END_BYTES);
+        // The store in a function of our own, as in the test above.
+        put(RADIO_STORE - 7, &[&[0x41, 0x54, 0x49, 0x89, 0xcc, 0x89, 0xd0][..], &RADIO_STORE_BYTES, &[0x41, 0x5c, 0xc3]].concat());
+        assert_eq!(crate::hook::target(base + FALLBACK + 10, &FALLBACK_JUMP[1..]), base + ROUTING);
+        assert!(layers(base).is_none(), "the title's own code is not a layer's");
+
+        // larp-more-better's hooks, as its `hook_pad_speaker` writes them
+        // (0.6.3's source; 0.7.0-hotfix2 writes the same): its stubs in one
+        // page (here inside the image, to be in a jump's reach), the fallback
+        // a `jmp` to `mov edi, [selector]; jmp [the routing]`, the `je`
+        // re-aimed, the radio's store a `jmp` and a four-byte no-op, the end
+        // of `PadHaptics`' maker a `jmp` to the page's first stub.
+        const STUBS: usize = 0x10_0000;
+        let (rewrite, slot, radio_stub, select) = (STUBS + 32, STUBS + 64, STUBS + 96, STUBS + 240);
+        put(rewrite, &[0x8b, 0x3d, 0x1a, 0, 0, 0, 0xff, 0x25, 0, 0, 0, 0]);
+        put(rewrite + 12, &((base + ROUTING) as u64).to_le_bytes());
+        put(slot, &2u32.to_le_bytes());
+        put(FALLBACK, &[&[0xe9][..], &rel(base + FALLBACK + 5, base + rewrite)].concat());
+        put(SELECTOR_6, &[&[0x0f, 0x84][..], &rel(base + SELECTOR_6 + 6, base + select)].concat());
+        put(RADIO_STORE, &[&[0xe9][..], &rel(base + RADIO_STORE + 5, base + radio_stub), &[0x0f, 0x1f, 0x40, 0x00]].concat());
+        let its_maker = [&[0xe9][..], &rel(base + MAKER_END + 5, base + STUBS)].concat();
+        put(MAKER_END, &its_maker);
+        // Its radio stub: the title's store, then back.
+        put(radio_stub, &[&RADIO_STORE_BYTES[..], &crate::hook::jump(base + RADIO_STORE + 9)].concat());
+
+        // The routing's fallback, run: `push rdi; jmp fallback`, and where
+        // the title's jump lands `mov eax, edi; pop rdi; ret`.
+        put(ROUTING, &[0x89, 0xf8, 0x5f, 0xc3]);
+        let enter = STUBS + 0x800;
+        put(enter, &[&[0x57, 0xe9][..], &rel(base + enter + 6, base + FALLBACK)].concat());
+        // SAFETY: the code just written; it keeps rdi and the stack.
+        let fallback: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base + enter) };
+        // SAFETY: the store's function, as in the test above.
+        let store: extern "win64" fn(*mut u8, u32) = unsafe { std::mem::transmute(base + RADIO_STORE - 7) };
+        let radio = || {
+            let mut start = [0u8; 0x400];
+            store(start.as_mut_ptr(), 0x1234);
+            assert_eq!(start[0x382..0x384], 0x1234u16.to_le_bytes());
+            start[0x394]
+        };
+        assert_eq!(fallback(), 2, "the layer's hook, its speaker not playing");
+        put(slot, &6u32.to_le_bytes());
+        assert_eq!(fallback(), 6, "the layer's hook, its speaker playing");
+        assert_eq!(radio(), 0);
+
+        let found = layers(base).expect("larp-more-better's hooks are known");
+        assert_eq!(found.page, base + STUBS);
+        assert!(layers_radio(base + RADIO_STORE, found.page).is_some());
+        assert!(layers_radio(base + RADIO_STORE, found.page + 0x1000).is_none(), "a jump to somewhere else is not its");
+        // A jump at the fallback to other code than its stub is not known.
+        put(rewrite, &[0x8b, 0x3d, 0x1b]);
+        assert!(layers(base).is_none());
+        assert!(unsafe { install(base) }.is_err(), "and nothing is placed over it");
+        assert_eq!(crate::hook::peek(base + MAKERS_CALL), Some(MAKERS_CALL_BYTES), "all or none");
+        assert_eq!(&crate::hook::peek::<5>(base + MAKER_END).unwrap()[..], &its_maker[..]);
+        put(rewrite, &[0x8b, 0x3d, 0x1a]);
+
+        // SAFETY: the image above; nothing runs in it but this test.
+        unsafe { install(base) }.expect("placed over the layer's hooks");
+        // Ours decides now, whatever the layer's selector says.
+        assert_eq!(fallback(), 2);
+        assert_eq!(radio(), 0);
+        ROUTED.store(1, Ordering::Release);
+        assert_eq!(fallback(), 6);
+        assert_eq!(radio(), 6);
+        ROUTED.store(0, Ordering::Release);
+        put(slot, &2u32.to_le_bytes());
+        assert_eq!(fallback(), 2);
+        // The sites: a call to our stub with the title's jump behind it, the
+        // `je` to ours (or to a relay to it), the radio a jump over all nine.
+        let now: [u8; 10] = crate::hook::peek(base + FALLBACK).unwrap();
+        assert_eq!((now[0], &now[5..]), (0xe8, &FALLBACK_JUMP[..]));
+        let je: [u8; 6] = crate::hook::peek(base + SELECTOR_6).unwrap();
+        assert_eq!(je[..2], [0x0f, 0x84]);
+        let to = crate::hook::target(base + SELECTOR_6 + 6, &je[2..]);
+        let ours = selector_6 as *const () as usize;
+        assert!(to == ours || crate::hook::peek(to) == Some(crate::hook::jump(ours)));
+        let jump: [u8; 9] = crate::hook::peek(base + RADIO_STORE).unwrap();
+        assert_eq!((jump[0], &jump[5..]), (0xe9, &[0xcc; 4][..]));
+        // The maker ends as the title's, so the layer makes no `Pad` of its
+        // own; a jump there to anywhere else is not the layer's.
+        assert_eq!(crate::hook::peek(base + MAKER_END), Some(MAKER_END_BYTES));
+        assert_eq!(layers_maker(base + MAKER_END, found.page), Ok(false));
+        // Ours are neither the title's code nor the layer's: not placed twice.
+        assert!(layers(base).is_none());
+        assert!(unsafe { install(base) }.is_err());
+
+        INSTALLED.store(false, Ordering::Release);
+        BASE.store(0, Ordering::Release);
     }
 }

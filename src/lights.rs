@@ -29,10 +29,11 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The player 1 light and the dark bar of the PS5 feel.
-pub fn set_feel(on: bool) {
-    PLAYER_ONE.store(on, Ordering::Relaxed);
-    DARK.store(on, Ordering::Relaxed);
+/// The player 1 light of the PS5 feel, and its dark bar (`ps5_lightbar`: the PS5's own light bar, which the PS5 feel
+/// can leave to the layer).
+pub fn set_feel(player_one: bool, dark: bool) {
+    PLAYER_ONE.store(player_one, Ordering::Relaxed);
+    DARK.store(dark, Ordering::Relaxed);
 }
 
 fn shown(s: &State) -> Shown {
@@ -104,5 +105,19 @@ mod tests {
         let mut e = [0u8; 47];
         apply(&mut e, Shown { rgb: Some([9, 8, 7]), leds: Some(0x04) });
         assert_eq!((e[1], e[38], e[41], e[43], e[44], e[45], e[46]), (0x14, 0x02, 0x02, 0x04, 9, 8, 7));
+    }
+
+    #[test]
+    fn the_ps5_feel_can_leave_the_bar_to_the_layer() {
+        let none = State { game: None, indicator: Lights { rgb: None, leds: None }, sent: Shown::default() };
+        set_feel(true, false);
+        assert_eq!(shown(&none), Shown { rgb: None, leds: Some(0x04) });
+        let mut e = [0u8; 47];
+        apply(&mut e, shown(&none));
+        assert_eq!((e[1], e[38], e[41], e[44], e[45], e[46]), (0x10, 0, 0, 0, 0, 0), "the bar is left out of the report");
+        let indicator = State { indicator: Lights { rgb: Some(0x102030), leds: None }, ..none };
+        assert_eq!(shown(&indicator).rgb, Some([0x10, 0x20, 0x30]), "the indicator still shows");
+        set_feel(true, true);
+        assert_eq!(shown(&State { game: None, indicator: Lights { rgb: None, leds: None }, sent: Shown::default() }).rgb, Some([0, 0, 0]));
     }
 }

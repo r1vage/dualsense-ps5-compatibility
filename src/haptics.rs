@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use crate::band::Band;
 use crate::reports::{HAPTICS_SAMPLES, haptics_report, speaker_report};
-use crate::{hook, pad, speaker};
+use crate::synth::{Fused, Tones, soft_clip};
+use crate::{hook, link, pad, speaker};
 
 /// The mixer's per-group output step and its first 17 bytes (`push rsi; push rdi; push rbx; sub rsp, 0xa0;
 /// mov rsi, [rcx+0x7b0]`, all position independent).
@@ -48,11 +49,18 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static FEEL_HAPTICS: AtomicBool = AtomicBool::new(false);
 /// The PS5's band limit on the USB actuators (`ps5_feel`).
 static BAND: AtomicBool = AtomicBool::new(false);
+/// The layer's motors as VODKA plays them ([`crate::synth`], `rumble_synth`) in place of the [`Hum`].
+pub static RUMBLE_SYNTH: AtomicBool = AtomicBool::new(false);
+/// The fewest input reports a second a Bluetooth link must bring before haptics stream over it (`bluetooth_min_rate`;
+/// 0: not looked at).
+pub static BT_MIN_RATE: AtomicU32 = AtomicU32::new(link::Check::MIN_RATE);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 /// A haptics stream to a pad (USB or Bluetooth) is open, and it sounded in the last quarter second.
 static STREAMING: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// The title's mixer has run its output step: the game runs.
+static MIXING: AtomicBool = AtomicBool::new(false);
 
 pub fn streaming() -> bool {
     STREAMING.load(Ordering::Acquire)
@@ -62,9 +70,32 @@ pub fn playing() -> bool {
     PLAYING.load(Ordering::Acquire)
 }
 
+/// Whether the game runs (its mixer has mixed a frame).
+pub fn mixing() -> bool {
+    MIXING.load(Ordering::Relaxed)
+}
+
+/// Drops what waits to be played: the game's vibration setting went to 0 ([`crate::vibration`]).
+pub fn clear() {
+    if let Some(ring) = lock().as_mut() {
+        ring.len = 0;
+    }
+}
+
+/// The layer's motors, 0 to 1 (heavy, light): still while the game's vibration setting is 0.
+fn motors() -> (f32, f32) {
+    if crate::vibration::muted() { (0.0, 0.0) } else { crate::layer::motors() }
+}
+
 /// Whether the game's haptics sound now (not counting the layer's motors).
 fn sounding(now: bool) {
     PLAYING.store(now, Ordering::Release);
+}
+
+/// The PS5's haptics layers are the game's while its haptics stream to a pad ([`crate::layers`]) and its vibration
+/// setting is not 0.
+fn layers(streaming: bool) {
+    crate::layers::sync(streaming && FEEL_HAPTICS.load(Ordering::Relaxed) && !crate::vibration::muted());
 }
 
 /// The layer's motors as haptics: the heavy one a low hum on the left actuator, the light one a higher hum on the
@@ -80,7 +111,7 @@ impl Hum {
 
     /// Adds the hum to `frames`, scaled by `scale` (one over the gain the frames get next); whether it hums.
     fn add(&mut self, frames: &mut [[f32; 2]], scale: f32) -> bool {
-        let (heavy, light) = crate::layer::motors();
+        let (heavy, light) = motors();
         if heavy == 0.0 && light == 0.0 {
             self.t = 0;
             return false;
@@ -183,13 +214,24 @@ const BT_STEP: usize = 16;
 const BT_BLOCK: usize = BT_STEP * HAPTICS_SAMPLES / 2;
 const SPEAKER_FRAMES: usize = 480;
 
-/// One Bluetooth report's samples: the frames times `gain`, low-passed, every 16th as signed bytes.
-fn bluetooth_samples(band: &mut Band, frames: &[[f32; 2]; BT_BLOCK], gain: f32) -> [i8; HAPTICS_SAMPLES] {
+/// One Bluetooth report's samples: the frames times `gain`, low-passed, every 16th as signed bytes. With `rumble`
+/// (the tones and the motors, heavy and light), each of those gets the tones' next frame, bent toward full scale
+/// where the two add up.
+fn bluetooth_samples(
+    band: &mut Band,
+    frames: &[[f32; 2]; BT_BLOCK],
+    gain: f32,
+    mut rumble: Option<(&mut Tones, (f32, f32))>,
+) -> [i8; HAPTICS_SAMPLES] {
     let mut out = [0i8; HAPTICS_SAMPLES];
     for (chunk, pair) in frames.chunks_exact(BT_STEP).zip(out.chunks_exact_mut(2)) {
         let mut last = [0.0; 2];
         for frame in chunk {
             last = band.push([frame[0] * gain, frame[1] * gain]);
+        }
+        if let Some((tones, (heavy, light))) = rumble.as_mut() {
+            let tone = tones.next(*heavy, *light);
+            last = [soft_clip(last[0] + tone[0]), soft_clip(last[1] + tone[1])];
         }
         for (sample, value) in pair.iter_mut().zip(last) {
             *sample = (value * 127.0).round() as i8;
@@ -225,7 +267,11 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if FEEL_HAPTICS.load(Ordering::Relaxed) {
+    if !MIXING.load(Ordering::Relaxed) {
+        MIXING.store(true, Ordering::Relaxed);
+    }
+    // With the game's vibration setting at 0 its haptics are mixed all the same, and left where they are.
+    if FEEL_HAPTICS.load(Ordering::Relaxed) && !crate::vibration::muted() {
         // SAFETY: the title's group, on its mixer thread, after the frame's mix.
         unsafe {
             if pad_haptics_group(IMAGE.load(Ordering::Relaxed)) == Some(group) {
@@ -397,6 +443,7 @@ mod player {
         fn new() -> Streaming {
             STREAMING.store(true, Ordering::Release);
             pad::to_haptics(false);
+            layers(true);
             Streaming
         }
     }
@@ -404,12 +451,111 @@ mod player {
         fn drop(&mut self) {
             PLAYING.store(false, Ordering::Release);
             STREAMING.store(false, Ordering::Release);
+            layers(false);
             crate::layer::stream_ended();
         }
     }
 
-    /// Streams the ring to a Bluetooth DualSense, one report every 10.7 ms while there is sound.
+    /// What a look at a Bluetooth pad's link came to.
+    enum Link {
+        Fast(f64),
+        Slow(f64),
+        /// Our reader sees none of the pad's input reports.
+        Unseen,
+        /// The pad went away meanwhile.
+        Gone,
+    }
+
+    /// Counts the pad's input reports until [`link::Check`] has its verdict (two seconds on a link that brings any).
+    fn check_link(reader: &mut pad::Reader, pad: &pad::Pad, min_rate: u32) -> Link {
+        let min = f64::from(min_rate);
+        let mut check = link::Check::new();
+        let started = Instant::now();
+        loop {
+            let verdict = match reader.next(50) {
+                pad::Input::Report => check.report(Instant::now(), min),
+                pad::Input::Quiet => check.overdue(Instant::now(), min),
+                pad::Input::Gone => return if pad.connected() { Link::Unseen } else { Link::Gone },
+            };
+            match verdict {
+                link::Verdict::Fast(rate) => return Link::Fast(rate),
+                link::Verdict::Slow(rate) => return Link::Slow(rate),
+                link::Verdict::Pending => {}
+            }
+            if !check.seen() && started.elapsed() > link::Check::SPAN + Duration::from_secs(1) {
+                return Link::Unseen;
+            }
+            if !pad.connected() {
+                return Link::Gone;
+            }
+        }
+    }
+
+    /// Leaves a Bluetooth pad to its own rumble until it goes away, or a USB endpoint to play on comes.
+    fn park(pad: &pad::Pad) {
+        let mut seen = 0;
+        while pad.connected() {
+            // SAFETY: COM calls on the player's thread, as in `run`.
+            if matches!(unsafe { find() }, Ok(Some(_))) {
+                return;
+            }
+            seen = pad::wait_change(seen, true);
+        }
+    }
+
+    /// Plays on a Bluetooth DualSense, if its link can carry the stream (`bluetooth_min_rate`, [`crate::link`]). A
+    /// stream the pad's input stopped under is tried again after another count, twice: a link drops out for other
+    /// reasons too.
     fn play_bluetooth(pad: &pad::Pad) {
+        let min_rate = BT_MIN_RATE.load(Ordering::Relaxed);
+        for stalls in 1.. {
+            let mut reader = if min_rate > 0 { pad::Reader::new(pad) } else { None };
+            match reader.as_mut().map(|reader| check_link(reader, pad, min_rate)) {
+                Some(Link::Fast(rate)) => {
+                    crate::log!("haptics: the Bluetooth link brings {rate:.0} input reports a second")
+                }
+                Some(Link::Slow(rate)) => {
+                    crate::log!(
+                        "haptics: the Bluetooth link is too slow for the haptics stream ({rate:.0} input reports a second, \
+                         bluetooth_min_rate={min_rate}); the pad keeps its own rumble. A faster Bluetooth adapter, or \
+                         USB, plays the haptics"
+                    );
+                    drop(reader);
+                    return park(pad);
+                }
+                Some(Link::Gone) => return,
+                Some(Link::Unseen) | None => {
+                    if min_rate > 0 {
+                        crate::log!(
+                            "haptics: the pad's input reports are not seen through our handle; its Bluetooth link is \
+                             not checked"
+                        );
+                    }
+                    reader = None;
+                }
+            }
+            if !stream_bluetooth(pad, reader.as_mut()) {
+                return;
+            }
+            drop(reader);
+            if stalls >= 3 {
+                crate::log!(
+                    "haptics: the pad's input stopped under the Bluetooth haptics stream for the third time; this \
+                     connection goes back to the pad's own rumble"
+                );
+                return park(pad);
+            }
+            crate::log!(
+                "haptics: the pad's input stopped for {} ms under the Bluetooth haptics stream; the stream pauses and \
+                 the link is counted again",
+                link::Watch::STALL.as_millis()
+            );
+        }
+    }
+
+    /// Streams the ring to a Bluetooth DualSense, one report every 10.7 ms. With `input` (our reader of the pad's
+    /// input reports) the stream stops once the input does ([`link::Watch`]); whether it stopped for that.
+    fn stream_bluetooth(pad: &pad::Pad, mut input: Option<&mut pad::Reader>) -> bool {
         let mut band = Band::new();
         // 200 bytes every 10 ms of the pad's clock, CELT only, cheapest.
         let mut encoder = crate::opus::Encoder::new(48_000, 2, 160_000, 0);
@@ -426,13 +572,17 @@ mod player {
         crate::log!("haptics: playing over Bluetooth");
         STREAMING.store(true, Ordering::Release);
         pad::to_haptics(true);
+        layers(true);
         let mut hum = Hum { t: 0 };
+        let mut tones = RUMBLE_SYNTH.load(Ordering::Relaxed).then(Tones::new);
         let _routed = Routed::new();
         let mut next = Instant::now();
         let (mut counter, mut quiet, mut failed, mut ticks) = (0u8, u32::MAX, 0u32, 0u32);
         let mut flowing = false;
         let mut felt_quiet = u32::MAX;
         let mut frames = [[0f32; 2]; BT_BLOCK];
+        let mut watch = link::Watch::new(Instant::now());
+        let mut stalled = false;
         while failed < 20 {
             let now = Instant::now();
             if next > now {
@@ -444,6 +594,28 @@ mod player {
             ticks = ticks.wrapping_add(1);
             if ticks % 100 == 0 && !pad.connected() {
                 break;
+            }
+            layers(true);
+            // The input reports that came since the last look: none for too long, and the link cannot carry both.
+            if let Some(reader) = input.as_mut() {
+                let now = Instant::now();
+                let mut readable = true;
+                for _ in 0..64 {
+                    match reader.next(0) {
+                        pad::Input::Report => watch.seen(now),
+                        pad::Input::Quiet => break,
+                        pad::Input::Gone => {
+                            readable = false;
+                            break;
+                        }
+                    }
+                }
+                if !readable {
+                    input = None;
+                } else if watch.stalled(now) {
+                    stalled = true;
+                    break;
+                }
             }
             let got = {
                 let mut guard = lock();
@@ -457,8 +629,13 @@ mod player {
             frames[got..].fill([0.0; 2]);
             let felt = frames.iter().any(|f| f[0] != 0.0 || f[1] != 0.0);
             let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-            hum.add(&mut frames, 1.0 / gain);
-            let samples = bluetooth_samples(&mut band, &frames, gain);
+            let samples = match tones.as_mut() {
+                Some(tones) => bluetooth_samples(&mut band, &frames, gain, Some((tones, motors()))),
+                None => {
+                    hum.add(&mut frames, 1.0 / gain);
+                    bluetooth_samples(&mut band, &frames, gain, None)
+                }
+            };
             voiced = speaker::routed() && speaker::queued() >= if voiced { 1 } else { BT_BLOCK * 3 / 2 };
             let heard = if voiced { speaker::drain_into(&mut spoken) } else { 0 };
             spoken[heard..].fill(0.0);
@@ -481,10 +658,12 @@ mod player {
         }
         PLAYING.store(false, Ordering::Release);
         STREAMING.store(false, Ordering::Release);
+        layers(false);
         crate::layer::stream_ended();
         if failed >= 20 {
             crate::log!("haptics: the Bluetooth pad stopped taking haptics reports");
         }
+        stalled
     }
 
     pub fn is_dualsense(name: &str) -> bool {
@@ -560,6 +739,7 @@ mod player {
             let mut last_felt = None::<Instant>;
             let mut voiced = false;
             let mut hum = Hum { t: 0 };
+            let mut fused = RUMBLE_SYNTH.load(Ordering::Relaxed).then(Fused::new);
             // Mixer frames since speech last came in, while too little of it waits to start.
             let mut stale = 0u32;
             let mut band = Band::new();
@@ -570,6 +750,7 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             loop {
                 std::thread::sleep(Duration::from_millis(3));
+                layers(true);
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
@@ -602,8 +783,9 @@ mod player {
                 }
                 // Sounding while anything was felt in the last quarter second.
                 sounding(last_felt.is_some_and(|t| t.elapsed() < Duration::from_millis(250)));
-                let (heavy, light) = crate::layer::motors();
-                let humming = heavy != 0.0 || light != 0.0;
+                let (heavy, light) = motors();
+                // The synthesised rumble dies away after the motors stop.
+                let humming = fused.as_ref().map_or(heavy != 0.0 || light != 0.0, |voice| voice.active(heavy, light));
                 let got = felt.max(heard).max(if humming { want } else { 0 });
                 if got == 0 {
                     // Let the endpoint run dry (it plays silence) rather than add latency.
@@ -612,7 +794,17 @@ mod player {
                 let data = render.GetBuffer(got as u32)?;
                 let mut gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                 frames[felt..got].fill([0.0; 2]);
-                hum.add(&mut frames[..got], 1.0 / gain);
+                match fused.as_mut() {
+                    Some(voice) => {
+                        for frame in &mut frames[..got] {
+                            *frame = voice.frame(*frame, gain, heavy, light);
+                        }
+                        gain = 1.0;
+                    }
+                    None => {
+                        hum.add(&mut frames[..got], 1.0 / gain);
+                    }
+                }
                 if BAND.load(Ordering::Relaxed) {
                     for frame in &mut frames[..got] {
                         *frame = band.push([frame[0] * gain, frame[1] * gain]);
@@ -668,12 +860,43 @@ mod tests {
     }
 
     #[test]
+    fn the_tones_go_into_the_bluetooth_samples_and_never_past_full_scale() {
+        let mut band = Band::new();
+        let mut tones = Tones::new();
+        // Silent haptics, the heavy motor at full speed: a tone on the left actuator only.
+        let silent = [[0f32; 2]; BT_BLOCK];
+        let mut peak = [0i8; 2];
+        for _ in 0..20 {
+            let s = bluetooth_samples(&mut band, &silent, 1.0, Some((&mut tones, (1.0, 0.0))));
+            for pair in s.chunks_exact(2) {
+                peak = [peak[0].max(pair[0].saturating_abs()), peak[1].max(pair[1].saturating_abs())];
+            }
+        }
+        assert!(peak[0] > 100 && peak[1] == 0, "{peak:?}");
+        // Haptics at full scale and both motors: the sum is bent toward full scale and keeps its sign.
+        let loud = [[1.0f32, -1.0]; BT_BLOCK];
+        let (mut top, mut bottom) = (i8::MIN, i8::MAX);
+        for n in 0..40 {
+            let s = bluetooth_samples(&mut band, &loud, 1.0, Some((&mut tones, (1.0, 1.0))));
+            // The low-pass has filled after the first reports.
+            if n >= 2 {
+                for pair in s.chunks_exact(2) {
+                    assert!(pair[0] >= -1 && pair[1] <= 1, "{pair:?}");
+                    top = top.max(pair[0]);
+                    bottom = bottom.min(pair[1]);
+                }
+            }
+        }
+        assert!(top > 115 && bottom < -115, "{top} {bottom}");
+    }
+
+    #[test]
     fn bluetooth_samples_are_signed_bytes() {
         let frames = [[1.0f32, -1.0]; BT_BLOCK];
         let mut band = Band::new();
         let mut last = [0i8; HAPTICS_SAMPLES];
         for _ in 0..40 {
-            last = bluetooth_samples(&mut band, &frames, 1.0);
+            last = bluetooth_samples(&mut band, &frames, 1.0, None);
         }
         assert!(last[62] > 120 && last[63] < -120, "{last:?}");
     }

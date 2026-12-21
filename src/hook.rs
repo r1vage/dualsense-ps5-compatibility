@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 
-use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -33,6 +33,21 @@ pub fn jump(to: usize) -> [u8; 14] {
 pub fn is(at: usize, bytes: &[u8]) -> bool {
     // SAFETY: every caller passes an address inside the mapped image.
     unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) == bytes }
+}
+
+/// The `N` bytes at `at`, which need not be memory at all (where a jump found in the game's code goes): `None` if
+/// they cannot be read.
+pub fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    let mut read = 0;
+    // SAFETY: our own process; the call fails rather than faults where there is no memory to read.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), N, &mut read) };
+    (ok != 0 && read == N).then_some(bytes)
+}
+
+/// Where the rel32 `rel` of an instruction that ends at `next` goes.
+pub fn target(next: usize, rel: &[u8]) -> usize {
+    next.wrapping_add_signed(i32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]) as isize)
 }
 
 /// Writes `new` over `old` at `at`, if `old` is what is there.
@@ -124,6 +139,16 @@ pub fn call_site(at: usize, old: &[u8; 5], hook: usize) -> Result {
     write(at, &new)
 }
 
+/// The jump at `at` (`E9` rel32, `old`) goes to `hook` instead.
+pub fn near_jump(at: usize, old: &[u8; 5], hook: usize) -> Result {
+    if old[0] != 0xE9 || !is(at, old) {
+        return Err(format!("{at:#x} is not the expected code"));
+    }
+    let mut new = [0xE9; 5];
+    new[1..].copy_from_slice(&reach(at, hook)?.to_le_bytes());
+    write(at, &new)
+}
+
 /// The conditional jump at `at` (`0F 8x` rel32, `old`) goes to `hook` instead, on the same condition.
 pub fn jump_site(at: usize, old: &[u8; 6], hook: usize) -> Result {
     if old[0] != 0x0F || old[1] & 0xF0 != 0x80 || !is(at, old) {
@@ -181,5 +206,19 @@ mod tests {
         // SAFETY: our code, `mov eax, 7; ret`.
         let f: extern "system" fn() -> u32 = unsafe { std::mem::transmute(code) };
         assert_eq!(f(), 7);
+    }
+
+    #[test]
+    fn a_jump_is_followed_only_into_memory() {
+        // A page of ours, and a jump in it to its own first bytes.
+        let code = slot(jump as *const () as usize, &[0xB8, 1, 0, 0, 0, 0xC3]).unwrap();
+        let at = code + 16;
+        patch(at, &[0; 5], &[0xE9, 0xEB, 0xFF, 0xFF, 0xFF]).unwrap();
+        let rel: [u8; 5] = peek(at).unwrap();
+        assert_eq!(target(at + 5, &rel[1..]), code);
+        assert_eq!(peek::<6>(code), Some([0xB8, 1, 0, 0, 0, 0xC3]));
+        // No memory there (the first page of the address space never is): not read, and no fault.
+        assert_eq!(peek::<4>(16), None);
+        assert_eq!(target(0x1000, &[0xF0, 0xFF, 0xFF, 0xFF]), 0xFF0);
     }
 }
