@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::band::Band;
 use crate::reports::{HAPTICS_SAMPLES, haptics_report, speaker_report};
 use crate::synth::{Fused, Tones, soft_clip};
-use crate::{hook, link, pad, speaker};
+use crate::{hook, link, pad, sonar, speaker};
 
 /// The mixer's per-group output step and its first 17 bytes (`push rsi; push rdi; push rbx; sub rsp, 0xa0;
 /// mov rsi, [rcx+0x7b0]`, all position independent).
@@ -374,7 +374,7 @@ mod player {
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
     use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
-    use windows::core::GUID;
+    use windows::core::{GUID, HSTRING};
 
     /// `PKEY_Device_FriendlyName`.
     const FRIENDLY_NAME: PROPERTYKEY =
@@ -398,11 +398,28 @@ mod player {
             || ["headphone", "headset", "earphone", "earbud"].iter().any(|word| name.contains(word))
     }
 
-    /// Windows' default output (the one the game plays on): whether it is headphones, and its name.
-    unsafe fn default_output(devices: &IMMDeviceEnumerator) -> windows::core::Result<(bool, String)> {
+    /// Windows' default output (the one the game plays on), or the device behind it when it is SteelSeries Sonar's:
+    /// whether it is headphones, and its name. `port` is Sonar's, kept between calls.
+    pub(super) unsafe fn default_output(
+        devices: &IMMDeviceEnumerator,
+        port: &mut Option<u16>,
+    ) -> windows::core::Result<(bool, String)> {
+        // SAFETY: COM calls with parameters built here.
+        unsafe {
+            let (headphones, name) = describe(&devices.GetDefaultAudioEndpoint(eRender, eConsole)?)?;
+            if let Some(id) = sonar::channel(&name).and_then(|channel| sonar::device(channel, port))
+                && let Ok((headphones, real)) = devices.GetDevice(&HSTRING::from(id)).and_then(|d| describe(&d))
+            {
+                return Ok((headphones, format!("{real} through {name}")));
+            }
+            Ok((headphones, name))
+        }
+    }
+
+    /// Whether an output is headphones, and its name.
+    pub(super) unsafe fn describe(device: &IMMDevice) -> windows::core::Result<(bool, String)> {
         // SAFETY: COM calls with parameters built here; each property is read, then freed.
         unsafe {
-            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let store = device.OpenPropertyStore(STGM_READ)?;
             let mut name = String::new();
             if let Ok(mut value) = store.GetValue(&FRIENDLY_NAME) {
@@ -435,8 +452,9 @@ mod player {
             let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
                 return;
             };
+            let mut port = None;
             loop {
-                if let Ok((headphones, name)) = default_output(&devices) {
+                if let Ok((headphones, name)) = default_output(&devices, &mut port) {
                     speaker::headphones(headphones, &name);
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -923,6 +941,25 @@ mod tests {
         assert!(is_headphones(Some(5), "Output"));
         assert!(is_headphones(None, "USB HEADSET"));
         assert!(!is_headphones(None, ""));
+    }
+
+    /// `cargo test -- --ignored --nocapture this_computers_output`: what the mod makes of the outputs here.
+    #[test]
+    #[ignore = "needs this computer's audio devices"]
+    fn this_computers_output() {
+        use windows::Win32::Media::Audio::{DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eRender};
+        use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+        // SAFETY: COM calls on this thread with parameters built here.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            println!("default: {:?}", player::default_output(&devices, &mut None).unwrap());
+            println!("Sonar's game channel: {:?}", sonar::device("game", &mut None));
+            let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            for i in 0..all.GetCount().unwrap() {
+                println!("output: {:?}", player::describe(&all.Item(i).unwrap()).unwrap());
+            }
+        }
     }
 
     #[test]

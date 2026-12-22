@@ -24,6 +24,7 @@ pub mod opus;
 pub mod pad;
 pub mod reports;
 pub mod rumble;
+pub mod sonar;
 pub mod speaker;
 pub mod synth;
 pub mod title;
