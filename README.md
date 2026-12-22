@@ -30,7 +30,9 @@ Status: first release. All its tests pass, but it has not yet been tried in game
   sound is sent as Opus. `speaker_volume` in the ini turns it down. While Windows plays on headphones (a device
   whose type or name says headphones or headset), those sounds stay in the headphones and the pad's speaker is
   silent; switch Windows to speakers or a television and they go to the pad again, without a restart. Where
-  Windows plays on SteelSeries Sonar, the device chosen in Sonar counts (its Classic mode).
+  Windows plays on SteelSeries Sonar, the device chosen in Sonar counts (its Classic mode). To find that device,
+  the mod asks SteelSeries GG's own service on this computer (127.0.0.1) and nothing else; it makes no other
+  network requests, and none at all when Sonar is not Windows' output.
 - **Light bar and player lights.** The game's own PS5 light colours (police lights and the like) show first, and
   with the PS5 feel the bar is dark around them, as on a PS5 (`ps5_lightbar`; 0 leaves the bar to your layer).
   With `lightbar`, an indicator that is not on the PS5, the bar shows the game's state the rest of the time: health

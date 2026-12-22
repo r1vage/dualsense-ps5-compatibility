@@ -5,6 +5,7 @@
 //! The service is not documented by SteelSeries: whatever is missing or unexpected here gives `None`.
 
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::w;
@@ -20,16 +21,36 @@ pub fn channel(name: &str) -> Option<&'static str> {
     Some(["chat", "media", "aux"].into_iter().find(|c| rest.starts_with(c)).unwrap_or("game"))
 }
 
-/// The id of the Windows device Sonar plays `channel` on. `sonar` keeps Sonar's address between calls.
-pub fn device(channel: &str, sonar: &mut Option<u16>) -> Option<String> {
-    if sonar.is_none() {
-        *sonar = find();
+/// Sonar's address, kept between calls, and when a lookup that failed may be tried again.
+#[derive(Default)]
+pub struct Lookup {
+    port: Option<u16>,
+    retry_at: Option<Instant>,
+}
+
+/// How long a failed lookup waits before GG is asked again (GG not running, or not answering).
+const RETRY: Duration = Duration::from_secs(30);
+
+/// Whether GG may be looked up now: never failed, or `RETRY` has passed since it did.
+fn may_look(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|at| now >= at)
+}
+
+/// The id of the Windows device Sonar plays `channel` on.
+pub fn device(channel: &str, sonar: &mut Lookup) -> Option<String> {
+    if sonar.port.is_none() {
+        let now = Instant::now();
+        if !may_look(sonar.retry_at, now) {
+            return None;
+        }
+        sonar.port = find();
+        sonar.retry_at = sonar.port.is_none().then(|| now + RETRY);
     }
-    let port = (*sonar)?;
+    let port = sonar.port?;
     let answer = get(port, false, "/mode").and_then(|mode| Some((mode, get(port, false, "/classicRedirections")?)));
     let Some((mode, redirections)) = answer else {
         // GG was restarted, perhaps on another port: looked up again next time.
-        *sonar = None;
+        sonar.port = None;
         return None;
     };
     // shortcut: Streamer mode is not followed, add `/streamRedirections` (its "monitoring" entry) when it is needed.
@@ -161,6 +182,15 @@ mod tests {
         assert_eq!(redirected(json, "aux"), None);
         assert_eq!(redirected(json, "media"), None);
         assert_eq!(redirected("404 page not found", "game"), None);
+    }
+
+    #[test]
+    fn a_failed_lookup_waits_30_seconds() {
+        let now = Instant::now();
+        assert!(may_look(None, now));
+        assert!(!may_look(Some(now + RETRY), now));
+        assert!(!may_look(Some(now + RETRY), now + RETRY - Duration::from_millis(1)));
+        assert!(may_look(Some(now + RETRY), now + RETRY));
     }
 
     #[test]

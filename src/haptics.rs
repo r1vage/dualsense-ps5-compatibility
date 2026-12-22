@@ -399,15 +399,15 @@ mod player {
     }
 
     /// Windows' default output (the one the game plays on), or the device behind it when it is SteelSeries Sonar's:
-    /// whether it is headphones, and its name. `port` is Sonar's, kept between calls.
+    /// whether it is headphones, and its name. `sonar` is the Sonar lookup, kept between calls.
     pub(super) unsafe fn default_output(
         devices: &IMMDeviceEnumerator,
-        port: &mut Option<u16>,
+        sonar: &mut sonar::Lookup,
     ) -> windows::core::Result<(bool, String)> {
         // SAFETY: COM calls with parameters built here.
         unsafe {
             let (headphones, name) = describe(&devices.GetDefaultAudioEndpoint(eRender, eConsole)?)?;
-            if let Some(id) = sonar::channel(&name).and_then(|channel| sonar::device(channel, port))
+            if let Some(id) = sonar::channel(&name).and_then(|channel| sonar::device(channel, sonar))
                 && let Ok((headphones, real)) = devices.GetDevice(&HSTRING::from(id)).and_then(|d| describe(&d))
             {
                 return Ok((headphones, format!("{real} through {name}")));
@@ -452,9 +452,9 @@ mod player {
             let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
                 return;
             };
-            let mut port = None;
+            let mut sonar = sonar::Lookup::default();
             loop {
-                if let Ok((headphones, name)) = default_output(&devices, &mut port) {
+                if let Ok((headphones, name)) = default_output(&devices, &mut sonar) {
                     speaker::headphones(headphones, &name);
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -953,8 +953,8 @@ mod tests {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-            println!("default: {:?}", player::default_output(&devices, &mut None).unwrap());
-            println!("Sonar's game channel: {:?}", sonar::device("game", &mut None));
+            println!("default: {:?}", player::default_output(&devices, &mut sonar::Lookup::default()).unwrap());
+            println!("Sonar's game channel: {:?}", sonar::device("game", &mut sonar::Lookup::default()));
             let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
             for i in 0..all.GetCount().unwrap() {
                 println!("output: {:?}", player::describe(&all.Item(i).unwrap()).unwrap());
